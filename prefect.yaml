@@ -1,0 +1,39 @@
+name: SafeGuard
+prefect-version: 3.9.5
+
+pull:
+  - prefect.deployments.steps.set_working_directory:
+      directory: /app
+
+deployments:
+  - name: safeguard-training-manual
+    version: "1.0.0"
+    tags: ["training", "mlops", "manual"]
+    description: >-
+      End-to-end SafeGuard training lifecycle (validate -> DVC sync -> preprocess
+      -> train -> evaluate -> log MLflow -> candidate gate). Defaults to safe dry_run.
+    entrypoint: src/orchestration/prefect_flows.py:safeguard_training_pipeline
+    work_pool:
+      name: safeguard-pool
+      work_queue_name: default
+      job_variables: {}
+    parameters:
+      experiment_id: "SMOKE"
+      dry_run: true
+      min_map50: 0.50
+      allow_register: false
+
+  - name: safeguard-monitoring-periodic
+    version: "1.0.0"
+    tags: ["monitoring", "evidently", "drift"]
+    description: >-
+      Periodic proxy data/prediction drift evaluation (Evidently AI) logging
+      statistical drift metrics to PostgreSQL system_metrics without affecting live FPS.
+    entrypoint: src/orchestration/prefect_flows.py:safeguard_monitoring_drift_flow
+    work_pool:
+      name: safeguard-pool
+      work_queue_name: default
+      job_variables: {}
+    schedules:
+      - interval: 900
+        active: true

@@ -6,9 +6,10 @@ const SCREENSHOT_DIR =
   process.env.PLAYWRIGHT_SCREENSHOT_DIR || 'test-results/screenshots';
 
 test.describe('SafeGuard End-to-End Workflows', () => {
-  test('verifies every SafeGuard workflow and captures audit screenshots against live ONNX backend', async ({
+  test('verifies full DB-backed workflows, demo video monitoring, evidence review, and captures screenshots', async ({
     page,
   }) => {
+    test.setTimeout(120_000);
     fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
     const consoleErrors: string[] = [];
@@ -31,6 +32,7 @@ test.describe('SafeGuard End-to-End Workflows', () => {
     await expect(page.getByText('Version: EXP-E-yolo11s-onnx')).toBeVisible();
     await expect(page.getByText('Provider: CPUExecutionProvider')).toBeVisible();
     await expect(page.getByText('opset 17 / 640px')).toBeVisible();
+    await expect(page.getByText('Monitoring Sessions (DB)')).toBeVisible();
     await page.getByRole('button', { name: 'Refresh Status' }).click();
     await expect(page.getByText('ONNX Model Ready')).toBeVisible({ timeout: 10_000 });
     await page.screenshot({
@@ -95,66 +97,114 @@ test.describe('SafeGuard End-to-End Workflows', () => {
       fullPage: true,
     });
 
-    // 4. Live Monitoring (Webcam Stream -> /predict/compliance -> ByteTrack + Compliance Alerts)
+    // 4. Live Monitoring (Demo Video Stream -> Real ONNX + ByteTrack + PostgreSQL Persistence)
     await page.getByRole('button', { name: 'Live Monitoring' }).click();
     await expect(page.getByRole('heading', { name: 'Live Monitoring' })).toBeVisible();
-    await page.getByRole('button', { name: 'Start Camera' }).click();
-    await expect(page.getByRole('button', { name: 'Stop Camera' })).toBeVisible({
-      timeout: 10_000,
-    });
+    await expect(page.locator('#demo-video-select')).toBeVisible({ timeout: 10_000 });
+
+    // Start streaming construction.mp4 through the full compliance pipeline
+    await page.getByRole('button', { name: 'Start Monitoring' }).click();
+    await expect(page.getByText('Session: active')).toBeVisible({ timeout: 15_000 });
+
+    // Wait until sufficient frames and frames-based persistence have run
     await expect
       .poll(
         async () => {
-          const txt = await page.locator('text=Processed Frames').locator('..').innerText();
+          const txt = await page.getByText('Frame Index').locator('..').innerText();
           return Number(txt.replace(/\D+/g, ''));
         },
-        { timeout: 25_000 },
+        { timeout: 30_000 },
       )
-      .toBeGreaterThanOrEqual(4);
-    await page.waitForTimeout(300);
+      .toBeGreaterThanOrEqual(30);
+
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, '05_live_monitoring.png'),
+      path: path.join(SCREENSHOT_DIR, '05_live_monitoring_demo_video.png'),
       fullPage: true,
     });
-    await page.getByRole('button', { name: 'Reset Track State' }).click();
-    await page.getByRole('button', { name: 'Stop Camera' }).click();
-    await expect(page.getByRole('button', { name: 'Start Camera' })).toBeVisible();
 
-    // 5. Alert History & Human Review Queue
-    await page.getByRole('button', { name: 'Alert History' }).click();
+    // Test Pause -> Resume -> Stop lifecycle
+    await page.getByRole('button', { name: 'Pause Monitoring' }).click();
+    await expect(page.getByText('Session: paused')).toBeVisible({ timeout: 10_000 });
+    await page.getByRole('button', { name: 'Resume Monitoring' }).click();
+    await expect(page.getByText('Session: active')).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(600);
+    await page.getByRole('button', { name: 'Stop Monitoring' }).click();
+    await expect(page.getByRole('button', { name: 'Start Monitoring' })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    // Also verify switching cleanly to Live Camera mode shows camera controls
+    await page.getByRole('button', { name: 'Live Camera' }).click();
+    await expect(page.getByRole('button', { name: 'Start Camera' })).toBeVisible();
+    await page.getByRole('button', { name: 'Demo Video Stream' }).click();
+
+    // 5. Alert History & Evidence Modal (including browser refresh persistence!)
+    await page.locator('aside').getByRole('button', { name: /Alert History/ }).click();
     await expect(
       page.getByRole('heading', { name: 'Alert History & Human Review Queue' }),
     ).toBeVisible();
 
     const alertRows = page.locator('tbody tr');
-    const alertCount = await alertRows.count();
-    if (process.env.PLAYWRIGHT_FAKE_VIDEO) {
-      expect(alertCount).toBeGreaterThan(0);
-    }
-    if (alertCount > 0) {
-      await alertRows.first().getByRole('button', { name: 'Verify' }).click();
-      await expect(alertRows.first().getByText('verified potential event')).toBeVisible();
-      if (alertCount > 1) {
-        await alertRows.nth(1).getByRole('button', { name: 'Dismiss' }).click();
-        await expect(alertRows.nth(1).getByText('dismissed false alarm')).toBeVisible();
-      }
-      await page.getByRole('button', { name: 'Verified', exact: true }).click();
-      await expect(alertRows.first()).toBeVisible();
-      await page.getByRole('button', { name: 'All', exact: true }).click();
-    } else {
-      await expect(page.getByText(/No potential alerts match this filter yet/)).toBeVisible();
-    }
+    await expect(alertRows.first()).toBeVisible({ timeout: 15_000 });
+
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '06_alert_history.png'),
       fullPage: true,
     });
 
-    // 6. Session Analytics (Recharts Bar + Line Charts)
+    // Open Evidence Modal on first persisted alert
+    await alertRows.first().getByRole('button', { name: 'Inspect & Review' }).click();
+    const modalDialog = page.getByRole('dialog');
+    await expect(modalDialog).toBeVisible();
+    await expect(modalDialog.getByRole('button', { name: 'Annotated Frame' })).toBeVisible();
+    await expect(modalDialog.getByRole('button', { name: 'Original Frame' })).toBeVisible();
+
+    // Verify evidence image loads cleanly
+    const modalImg = modalDialog.locator('img').first();
+    await expect(modalImg).toBeVisible();
+    await expect
+      .poll(async () =>
+        modalImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0),
+      )
+      .toBe(true);
+
+    // Add notes and confirm violation
+    await modalDialog.locator('#review-notes').fill('Verified missing hard hat in E2E audit.');
+    await modalDialog.getByRole('button', { name: 'Confirm violation' }).click();
+    await expect(modalDialog.getByText('Confirmed violation')).toBeVisible({ timeout: 10_000 });
+
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, '06b_alert_detail_modal.png'),
+      fullPage: true,
+    });
+    await modalDialog.getByRole('button', { name: 'Close alert detail' }).click();
+
+    // If a second alert exists, test marking false alarm and verifying Dismissed filter retains it
+    const totalRows = await alertRows.count();
+    if (totalRows > 1) {
+      await alertRows.nth(1).getByRole('button', { name: 'Inspect & Review' }).click();
+      const secondDialog = page.getByRole('dialog');
+      await expect(secondDialog).toBeVisible();
+      await secondDialog.locator('#dismissal-reason').selectOption('occlusion');
+      await secondDialog.locator('#review-notes').fill('Dismissed in automated audit check.');
+      await secondDialog.getByRole('button', { name: 'Mark false alarm' }).click();
+      await expect(secondDialog.getByText('Marked false alarm')).toBeVisible({ timeout: 10_000 });
+      await secondDialog.getByRole('button', { name: 'Close alert detail' }).click();
+
+      await page.getByRole('button', { name: /Dismissed \(/ }).click();
+      await expect(alertRows.first()).toBeVisible();
+      await page.getByRole('button', { name: /All \(/ }).click();
+    }
+
+    // 6. Operational & Session Analytics (DB + Recharts)
     await page.getByRole('button', { name: 'Analytics' }).click();
-    await expect(page.getByRole('heading', { name: 'Session Analytics' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Operational & Session Analytics' }),
+    ).toBeVisible();
     await expect(page.locator('.recharts-responsive-container svg').first()).toBeVisible({
       timeout: 15_000,
     });
+    await expect(page.getByText('Persisted Sessions Breakdown')).toBeVisible();
     await page.waitForTimeout(300);
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '07_analytics.png'),
@@ -167,7 +217,6 @@ test.describe('SafeGuard End-to-End Workflows', () => {
       page.getByRole('heading', { name: 'Model & Operational Monitoring' }),
     ).toBeVisible();
     await expect(page.getByText('Out of')).toBeVisible();
-    await expect(page.locator('tbody tr').first()).toBeVisible();
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '08_model_monitoring.png'),
       fullPage: true,
@@ -188,15 +237,24 @@ test.describe('SafeGuard End-to-End Workflows', () => {
       fullPage: true,
     });
 
-    // 9. Overview (Populated Session Summary)
+    // 9. Overview (Populated DB Sessions & Alerts Summary)
     await page.getByRole('button', { name: 'Overview' }).click();
     await expect(page.getByRole('heading', { name: 'Operational Overview' })).toBeVisible();
-    await expect(page.getByText(/Across \d+ completed inference calls/)).toBeVisible();
-    await expect(page.locator('tbody tr').first()).toBeVisible();
+    await expect(page.getByText('Monitoring Session History')).toBeVisible();
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: 10_000 });
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, '10_overview_populated.png'),
       fullPage: true,
     });
+
+    // 10. Reload browser to verify full PostgreSQL & evidence persistence across page refresh
+    await page.reload();
+    await page.waitForLoadState('networkidle');
+    await expect(page.getByText('Monitoring Session History')).toBeVisible();
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: 10_000 });
+    await page.locator('aside').getByRole('button', { name: /Alert History/ }).click();
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('button', { name: /Confirmed \(/ })).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

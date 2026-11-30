@@ -23,11 +23,17 @@ venv/
 .env.*
 !.env.example
 
-# DVC-managed datasets & model binaries (never commit to Git)
+# DVC-managed datasets, model binaries & video files (never commit to Git)
 .dvc/local_remote/
+.dvc/cache/
+.dvc/tmp/
 data/raw/*
 data/interim/*
 data/processed/*
+data/samples/*.mp4
+data/samples/*.webm
+data/samples/*.mov
+data/samples/*.avi
 !data/raw/.gitkeep
 !data/interim/.gitkeep
 !data/processed/.gitkeep
@@ -41,83 +47,31 @@ models/*
 *.zip
 *.tar.gz
 
-# MLflow local artifacts & databases
+# MLflow, Prefect & runtime artifacts/databases
 mlruns/
 mlartifacts/
 mlflow.db
+prefect.db*
+.prefect/
+*.db
+*.db-wal
+*.db-shm
 runs/
 logs/
+evidence/
 reports/monitoring/*.html
 reports/monitoring/*.jsonl
 
-# Frontend Node.js
+# Frontend Node.js & Playwright artifacts
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/*.tsbuildinfo
+*.tsbuildinfo
 frontend/playwright-report/
 frontend/test-results/
-
-# IDE & OS
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.pytest_cache/
-.coverage
-htmlcov/
-dist/
-build/
-
-# Virtual environments
-.venv/
-.venv-backend/
-.venv-train/
-venv/
-
-# Environment variables & secrets
-.env
-.env.*
-!.env.example
-
-# DVC-managed datasets & model binaries (never commit to Git)
-.dvc/local_remote/
-data/raw/*
-data/interim/*
-data/processed/*
-!data/raw/.gitkeep
-!data/interim/.gitkeep
-!data/processed/.gitkeep
-models/*
-!models/.gitkeep
-*.pt
-*.pth
-*.onnx
-*.onnx.data
-*.engine
-*.zip
-*.tar.gz
-
-# MLflow local artifacts & databases
-mlruns/
-mlartifacts/
-mlflow.db
-runs/
-logs/
-reports/monitoring/*.html
-reports/monitoring/*.jsonl
-
-# Frontend Node.js
-frontend/node_modules/
-frontend/dist/
-frontend/.vite/
-frontend/playwright-report/
-frontend/test-results/
+playwright-report/
+test-results/
 
 # IDE & OS
 .vscode/

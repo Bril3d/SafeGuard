@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from urllib.parse import quote_plus
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -112,10 +113,71 @@ class Settings(BaseSettings):
             "Optional filesystem path for anonymized JSONL prediction telemetry."
         ),
     )
+    database_url: str | None = Field(
+        default=None,
+        description=(
+            "SQLAlchemy database URL overriding PostgreSQL component variables."
+        ),
+    )
+    postgres_host: str = Field(
+        default="localhost",
+        description="PostgreSQL hostname when SAFEGUARD_DATABASE_URL is unset.",
+    )
+    postgres_port: int = Field(
+        default=5432,
+        ge=1,
+        le=65535,
+        description="PostgreSQL port.",
+    )
+    postgres_db: str = Field(
+        default="safeguard",
+        description="PostgreSQL application database name.",
+    )
+    postgres_user: str = Field(
+        default="safeguard",
+        description="PostgreSQL application user.",
+    )
+    postgres_password: str = Field(
+        default="",
+        description="PostgreSQL application password supplied via environment.",
+    )
+    db_auto_migrate: bool = Field(
+        default=True,
+        description="Run Alembic upgrade head automatically during lifespan startup.",
+    )
+    evidence_dir: str = Field(
+        default="evidence",
+        description="Persistent directory for alert evidence frames and clips.",
+    )
+    sample_video_dir: str = Field(
+        default="data/samples",
+        description="Directory scanned at startup for bundled licensed demo videos.",
+    )
+    max_video_upload_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        gt=0,
+        description="Maximum uploaded demo video file size in bytes (50 MB).",
+    )
     cors_origins: list[str] = Field(
         default=["http://localhost:5173", "http://localhost:3000"],
         description="Allowed CORS origins for browser clients.",
     )
+
+    @property
+    def resolved_database_url(self) -> str:
+        """Build SQLAlchemy URL from SAFEGUARD_DATABASE_URL or Postgres vars."""
+        explicit = (self.database_url or "").strip()
+        if explicit:
+            return explicit
+        user = quote_plus(self.postgres_user)
+        if self.postgres_password:
+            auth = f"{user}:{quote_plus(self.postgres_password)}"
+        else:
+            auth = user
+        return (
+            f"postgresql+psycopg://{auth}@{self.postgres_host}:"
+            f"{self.postgres_port}/{self.postgres_db}"
+        )
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections import OrderedDict
 import threading
 import time
+import uuid
+
+import numpy as np
 
 from backend.app.schemas import (
     AlertStatusUpdateResponse,
@@ -16,10 +19,13 @@ from backend.app.schemas import (
     ComplianceSummarySchema,
     DetectionSchema,
     PersonAssociationSchema,
+    PredictResponse,
     StreamAnalyticsResponse,
     TrackSchema,
 )
+from backend.app.services.evidence_storage import EvidenceStorage
 from backend.app.services.inference_service import InferenceService
+from backend.app.services.monitoring_repository import MonitoringRepository
 from src.compliance.alerts import ComplianceEvent
 from src.compliance.rules import ComplianceConfig, ComplianceEngine, DetectionInput
 from src.tracking.tracker import ByteTrackTracker, Track, TrackerConfig
@@ -75,11 +81,15 @@ class CompliancePipelineService:
         compliance_config: ComplianceConfig | None = None,
         tracker_config: TrackerConfig | None = None,
         max_streams: int = 32,
+        repository: MonitoringRepository | None = None,
+        evidence_storage: EvidenceStorage | None = None,
     ) -> None:
         self._inference_service = inference_service
         self._compliance_config = compliance_config or ComplianceConfig()
         self._tracker_config = tracker_config or TrackerConfig()
         self._max_streams = max(1, max_streams)
+        self._repository = repository
+        self._evidence_storage = evidence_storage
         self._lock = threading.Lock()
         self._streams: OrderedDict[str, tuple[ComplianceEngine, threading.Lock]] = (
             OrderedDict()
@@ -198,7 +208,68 @@ class CompliancePipelineService:
             conf_threshold=conf_threshold,
             iou_threshold=iou_threshold,
         )
+        response, _ = self._evaluate_and_persist(
+            pred=pred,
+            frame_bgr=frame_bgr,
+            request_id=request_id,
+            stream_id=stream_id,
+            frame_id=frame_id,
+            timestamp=timestamp,
+            video_timestamp=timestamp,
+            session_type="webcam",
+        )
+        return response
 
+    def process_bgr_frame(
+        self,
+        frame_bgr: np.ndarray,
+        request_id: str,
+        stream_id: str,
+        frame_id: str | None = None,
+        conf_threshold: float | None = None,
+        iou_threshold: float | None = None,
+        timestamp: float | None = None,
+        video_timestamp: float | None = None,
+        session_type: str = "demo_video",
+        video_source_id: int | None = None,
+        clip_frames_bgr: list[np.ndarray] | None = None,
+        clip_fps: float = 10.0,
+    ) -> tuple[ComplianceMonitorResponse, list[dict[str, object]]]:
+        """Run exact ONNX -> ByteTrack -> Compliance -> Persistence on a video frame."""
+        pred = self._inference_service.predict_bgr_frame(
+            frame_bgr=frame_bgr,
+            request_id=request_id,
+            conf_threshold=conf_threshold,
+            iou_threshold=iou_threshold,
+        )
+        return self._evaluate_and_persist(
+            pred=pred,
+            frame_bgr=frame_bgr,
+            request_id=request_id,
+            stream_id=stream_id,
+            frame_id=frame_id,
+            timestamp=timestamp,
+            video_timestamp=video_timestamp,
+            session_type=session_type,
+            video_source_id=video_source_id,
+            clip_frames_bgr=clip_frames_bgr,
+            clip_fps=clip_fps,
+        )
+
+    def _evaluate_and_persist(
+        self,
+        pred: PredictResponse,
+        frame_bgr: np.ndarray,
+        request_id: str,
+        stream_id: str,
+        frame_id: str | None,
+        timestamp: float | None,
+        video_timestamp: float | None = None,
+        session_type: str = "webcam",
+        video_source_id: int | None = None,
+        clip_frames_bgr: list[np.ndarray] | None = None,
+        clip_fps: float = 10.0,
+    ) -> tuple[ComplianceMonitorResponse, list[dict[str, object]]]:
         t_comp0 = time.perf_counter()
         det_inputs = [
             DetectionInput(
@@ -218,7 +289,66 @@ class CompliancePipelineService:
                 frame_bgr=frame_bgr,
                 frame_size=(pred.image_width, pred.image_height),
             )
+            analytics_snap = engine.get_analytics()
         comp_ms = round((time.perf_counter() - t_comp0) * 1000.0, 3)
+
+        persisted_meta: list[dict[str, object]] = []
+        if self._repository is not None:
+            persisted_inputs: list[
+                tuple[ComplianceEvent, str | None, str | None, str | None, str | None]
+            ] = []
+            for evt in comp_res.events:
+                uid = f"evt-{uuid.uuid4().hex[:12]}"
+                orig_rel: str | None = None
+                ann_rel: str | None = None
+                clip_rel: str | None = None
+                if self._evidence_storage is not None:
+                    orig_rel, ann_rel = self._evidence_storage.save_event_images(
+                        stream_id=stream_id,
+                        event_uid=uid,
+                        original_frame_bgr=frame_bgr,
+                        annotated_b64=evt.evidence_frame_b64,
+                    )
+                    if clip_frames_bgr:
+                        clip_rel = self._evidence_storage.save_video_clip(
+                            stream_id=stream_id,
+                            event_uid=uid,
+                            frames_bgr=clip_frames_bgr,
+                            fps=clip_fps,
+                        )
+                persisted_inputs.append((evt, uid, orig_rel, ann_rel, clip_rel))
+
+            persisted_rows = self._repository.record_compliance_frame(
+                stream_id=stream_id,
+                model_version=pred.model_version,
+                frames_processed=analytics_snap.frames_processed,
+                workers_observed=analytics_snap.workers_observed,
+                inference_ms=pred.timings_ms.inference_ms,
+                new_events=persisted_inputs,
+                video_timestamp=video_timestamp,
+                session_type=session_type,
+                video_source_id=video_source_id,
+            )
+            persisted_meta = [
+                {
+                    "event_uid": row.event_uid,
+                    "violation_type": row.violation_type,
+                    "track_id": row.track_id,
+                    "confidence": row.confidence,
+                    "review_status": row.review_status,
+                    "evidence_frame_url": (
+                        f"/api/alerts/{row.event_uid}/evidence/annotated"
+                        if row.evidence_frame_path
+                        else None
+                    ),
+                    "video_clip_url": (
+                        f"/api/alerts/{row.event_uid}/evidence/clip"
+                        if row.video_clip_path
+                        else None
+                    ),
+                }
+                for row in persisted_rows
+            ]
 
         compliant_cnt = sum(
             1 for a in comp_res.associations if a.overall_status == "compliant"
@@ -245,7 +375,7 @@ class CompliancePipelineService:
             if a.overall_status == "insufficient_visibility"
         )
 
-        return ComplianceMonitorResponse(
+        response = ComplianceMonitorResponse(
             request_id=request_id,
             stream_id=stream_id,
             frame_id=frame_id,
@@ -294,3 +424,4 @@ class CompliancePipelineService:
             timings_ms=pred.timings_ms,
             compliance_ms=comp_ms,
         )
+        return response, persisted_meta

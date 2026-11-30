@@ -1,4 +1,28 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-safeguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme-local-only}
+      POSTGRES_DB: ${POSTGRES_DB:-safeguard}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    networks:
+      - safeguard_net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U $${POSTGRES_USER:-safeguard} -d $${POSTGRES_DB:-safeguard}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
   backend:
     build:
       context: .
@@ -16,10 +40,19 @@ services:
       SAFEGUARD_COMPLIANCE_COOLDOWN_SECONDS: ${SAFEGUARD_COMPLIANCE_COOLDOWN_SECONDS:-10.0}
       SAFEGUARD_COMPLIANCE_CAPTURE_EVIDENCE: ${SAFEGUARD_COMPLIANCE_CAPTURE_EVIDENCE:-true}
       SAFEGUARD_PREDICTION_LOG_PATH: ${SAFEGUARD_PREDICTION_LOG_PATH:-/app/logs/predictions.jsonl}
+      SAFEGUARD_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-safeguard}:${POSTGRES_PASSWORD:-changeme-local-only}@postgres:5432/${POSTGRES_DB:-safeguard}
+      SAFEGUARD_DB_AUTO_MIGRATE: ${SAFEGUARD_DB_AUTO_MIGRATE:-true}
+      SAFEGUARD_EVIDENCE_DIR: ${SAFEGUARD_EVIDENCE_DIR:-/app/evidence}
+      SAFEGUARD_SAMPLE_VIDEO_DIR: ${SAFEGUARD_SAMPLE_VIDEO_DIR:-/app/data/samples}
       SAFEGUARD_CORS_ORIGINS: ${SAFEGUARD_CORS_ORIGINS:-["http://localhost:3000","http://localhost:5173"]}
     volumes:
       - ./models/production:/app/models/production:ro
+      - ./data/samples:/app/data/samples:ro
       - monitoring_logs:/app/logs
+      - evidence_data:/app/evidence
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     networks:
@@ -93,6 +126,30 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  prefect-worker:
+    build:
+      context: .
+      dockerfile: docker/prefect-worker.Dockerfile
+    environment:
+      PREFECT_API_URL: http://prefect:4200/api
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      SAFEGUARD_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-safeguard}:${POSTGRES_PASSWORD:-changeme-local-only}@postgres:5432/${POSTGRES_DB:-safeguard}
+    volumes:
+      - ./data:/app/data:ro
+      - ./models:/app/models:ro
+      - ./reports:/app/reports
+      - monitoring_logs:/app/logs:ro
+    depends_on:
+      prefect:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    networks:
+      - safeguard_net
+    restart: unless-stopped
+
   prometheus:
     image: prom/prometheus:v3.2.1
     ports:
@@ -155,6 +212,8 @@ services:
       - safeguard_net
 
 volumes:
+  postgres_data:
+  evidence_data:
   mlflow_data:
   prefect_data:
   prometheus_data:

@@ -14,18 +14,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.app.config import get_settings
+from backend.app.db.init_db import run_migrations
+from backend.app.db.session import create_db_engine, create_session_factory
 from backend.app.inference import ONNXDetector
 from backend.app.monitoring import OperationalMonitor
+from backend.app.routes.alerts import router as alerts_router
 from backend.app.routes.compliance import router as compliance_router
 from backend.app.routes.dependencies import build_compliance_service
 from backend.app.routes.health import router as health_router
 from backend.app.routes.inference import router as inference_router
+from backend.app.routes.monitoring import router as monitoring_router
 from backend.app.schemas import ErrorDetail, ErrorResponse
+from backend.app.services.evidence_storage import EvidenceStorage
 from backend.app.services.inference_service import (
     ImageValidationError,
     InferenceService,
     ModelUnavailableError,
 )
+from backend.app.services.monitoring_repository import MonitoringRepository
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +115,37 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     monitor = OperationalMonitor(log_path=log_path)
     application.state.monitor = monitor
 
+    db_url = settings.resolved_database_url
+    try:
+        if settings.db_auto_migrate:
+            run_migrations(database_url=db_url, revision="head", direction="upgrade")
+        db_engine = create_db_engine(db_url)
+    except Exception:
+        if (settings.database_url or "").strip() or settings.env != "development":
+            raise
+        fallback_db = Path("logs/safeguard_local.db")
+        fallback_db.parent.mkdir(parents=True, exist_ok=True)
+        db_url = f"sqlite:///{fallback_db.resolve().as_posix()}"
+        logger.warning(
+            "PostgreSQL unreachable in local development mode; falling back to %s",
+            db_url,
+        )
+        if settings.db_auto_migrate:
+            run_migrations(database_url=db_url, revision="head", direction="upgrade")
+        db_engine = create_db_engine(db_url)
+
+    application.state.db_engine = db_engine
+    session_factory = create_session_factory(db_engine)
+    application.state.db_session_factory = session_factory
+    evidence_dir = Path(settings.evidence_dir)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    application.state.evidence_dir = evidence_dir
+    evidence_storage = EvidenceStorage(evidence_dir)
+    monitoring_repo = MonitoringRepository(session_factory)
+    application.state.evidence_storage = evidence_storage
+    application.state.monitoring_repo = monitoring_repo
+    monitoring_repo.sync_sample_videos_dir(Path(settings.sample_video_dir))
+
     inf_service = InferenceService(
         detector=detector,
         model_version=str(application.state.loaded_model_version),
@@ -118,15 +155,24 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     )
     application.state.inference_service = inf_service
     application.state.compliance_service = build_compliance_service(
-        settings, inf_service
+        settings,
+        inf_service,
+        repository=monitoring_repo,
+        evidence_storage=evidence_storage,
     )
 
     yield
     application.state.detector = None
     application.state.inference_service = None
     application.state.compliance_service = None
+    application.state.monitoring_repo = None
+    application.state.evidence_storage = None
     application.state.monitor = None
     application.state.model_loaded = False
+    if getattr(application.state, "db_engine", None) is not None:
+        application.state.db_engine.dispose()
+        application.state.db_engine = None
+    application.state.db_session_factory = None
 
 
 def create_app() -> FastAPI:
@@ -232,6 +278,11 @@ def create_app() -> FastAPI:
     application.include_router(health_router)
     application.include_router(inference_router)
     application.include_router(compliance_router)
+    application.include_router(monitoring_router, prefix="/api")
+    application.include_router(alerts_router, prefix="/api")
+    # Compatibility unprefixed aliases for reverse proxies stripping /api
+    application.include_router(monitoring_router, include_in_schema=False)
+    application.include_router(alerts_router, include_in_schema=False)
     return application
 
 

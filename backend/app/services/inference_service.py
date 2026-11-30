@@ -350,6 +350,44 @@ class InferenceService:
         )
         return resp, frame_bgr
 
+    def predict_bgr_frame(
+        self,
+        frame_bgr: np.ndarray,
+        request_id: str,
+        conf_threshold: float | None = None,
+        iou_threshold: float | None = None,
+        route_label: str = "/api/monitoring/ws/video",
+    ) -> PredictResponse:
+        """Run singleton ONNX inference directly on an OpenCV BGR video frame."""
+        if frame_bgr.size == 0 or frame_bgr.ndim != 3:
+            raise ImageValidationError("Decoded video frame is empty or malformed.")
+
+        det = self._require_detector()
+        t_prep0 = time.perf_counter()
+        image = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        decode_ms = (time.perf_counter() - t_prep0) * 1000.0
+        applied_conf = det.default_conf if conf_threshold is None else conf_threshold
+        applied_iou = det.default_iou if iou_threshold is None else iou_threshold
+        out = det.predict_image(
+            image=image,
+            conf_threshold=applied_conf,
+            iou_threshold=applied_iou,
+        )
+        if self.monitor is not None:
+            self.monitor.record_prediction(
+                route=route_label,
+                status_code=200,
+                model_version=self.model_version,
+                inference_ms=out.timings_ms["inference_ms"],
+                image_width=out.image_width,
+                image_height=out.image_height,
+                detections=out.detections,
+                request_id=request_id,
+            )
+        return self._build_predict_response(
+            out, decode_ms, applied_conf, applied_iou, request_id
+        )
+
     def predict_and_visualize(
         self,
         payload: bytes,

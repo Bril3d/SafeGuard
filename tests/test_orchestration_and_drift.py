@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
+import yaml
 
 from src.monitoring.drift import evaluate_proxy_drift
 from src.orchestration.prefect_flows import (
@@ -90,3 +91,99 @@ def test_prefect_data_and_ct_flows_skip_and_trigger_cleanly(
     )
     assert ct_run["retraining_triggered"] is True
     assert [s for s, _ in executed] == list(TRAINING_STAGES)
+
+
+def test_safeguard_training_pipeline_runs_all_seven_tasks_and_gates_registration(
+    monkeypatch,
+) -> None:
+    """Main Prefect training flow executes 7 ordered tasks and gates registration."""
+    from src.orchestration.prefect_flows import safeguard_training_pipeline
+
+    def _fake_cmd(cmd: list[str]):
+        return {"cmd": cmd, "returncode": 0, "stdout": "ok", "stderr": ""}
+
+    monkeypatch.setattr("src.orchestration.prefect_flows._run_cli_step", _fake_cmd)
+    monkeypatch.setattr(
+        "src.orchestration.prefect_flows._read_eval_map50",
+        lambda _path: 0.42,
+    )
+
+    dry_out = safeguard_training_pipeline(
+        experiment_id="SMOKE",
+        dry_run=True,
+        min_map50=0.50,
+        allow_register=False,
+    )
+    assert dry_out["status"] == "completed"
+    assert dry_out["duration_seconds"] >= 0.0
+    task_names = [t["task"] for t in dry_out["tasks"]]
+    assert task_names == [
+        "validate_dataset",
+        "sync_dvc_data",
+        "preprocess_data",
+        "train_model",
+        "evaluate_model",
+        "log_mlflow",
+        "register_model_candidate",
+    ]
+    assert dry_out["tasks"][-1]["gate_decision"] == "skipped_dry_run"
+
+    rejected_out = safeguard_training_pipeline(
+        experiment_id="SMOKE",
+        dry_run=False,
+        min_map50=0.50,
+        allow_register=True,
+    )
+    assert rejected_out["tasks"][-1]["gate_decision"] == "rejected_below_threshold"
+
+
+def test_monitoring_drift_flow_persists_system_metrics(tmp_path: Path) -> None:
+    """Periodic monitoring flow generates Evidently report and stores SystemMetric."""
+    from sqlalchemy import select
+    from backend.app.db.init_db import run_migrations
+    from backend.app.db.models import SystemMetric
+    from backend.app.db.session import create_db_engine, create_session_factory
+    from src.orchestration.prefect_flows import safeguard_monitoring_drift_flow
+
+    db_url = f"sqlite:///{(tmp_path / 'prefect_mon.db').as_posix()}"
+    run_migrations(database_url=db_url)
+    pred_log = tmp_path / "predictions.jsonl"
+    out_json = tmp_path / "drift.json"
+    out_html = tmp_path / "drift.html"
+
+    res = safeguard_monitoring_drift_flow(
+        pred_log_path=pred_log,
+        output_json=out_json,
+        output_html=out_html,
+        database_url=db_url,
+    )
+    assert res["status"] == "completed"
+    assert out_json.exists()
+    assert out_html.exists()
+
+    engine = create_db_engine(db_url)
+    with create_session_factory(engine)() as db:
+        metrics = list(db.scalars(select(SystemMetric)).all())
+        names = {m.metric_name for m in metrics}
+        assert "proxy_drift_share" in names
+        assert "proxy_drift_detected" in names
+    engine.dispose()
+
+
+def test_prefect_yaml_defines_deployments_and_safe_defaults() -> None:
+    """prefect.yaml registers main training and periodic drift deployments safely."""
+    prefect_file = Path("prefect.yaml")
+    assert prefect_file.exists()
+    cfg = yaml.safe_load(prefect_file.read_text(encoding="utf-8"))
+    deployments = {d["name"]: d for d in cfg.get("deployments", [])}
+    assert "safeguard-training-manual" in deployments
+    assert "safeguard-monitoring-periodic" in deployments
+
+    train_dep = deployments["safeguard-training-manual"]
+    assert train_dep["work_pool"]["name"] == "safeguard-pool"
+    assert train_dep["parameters"]["dry_run"] is True
+    assert train_dep["parameters"]["allow_register"] is False
+
+    mon_dep = deployments["safeguard-monitoring-periodic"]
+    assert mon_dep["work_pool"]["name"] == "safeguard-pool"
+    assert len(mon_dep.get("schedules", [])) >= 1

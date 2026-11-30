@@ -1,10 +1,22 @@
-import { Activity, AlertTriangle, Camera, ImageIcon, Images } from 'lucide-react';
-import type { HealthResponse, ModelMetadataResponse } from '../../types/api';
+import { Activity, AlertTriangle, Camera, Film, ImageIcon, Images } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  fetchDashboardSummary,
+  fetchMonitoringSessions,
+  fetchPersistentAlerts,
+  resolveBackendAssetUrl,
+} from '../../services/api';
+import type {
+  DashboardSummaryResponse,
+  HealthResponse,
+  ModelMetadataResponse,
+  MonitoringSessionSchema,
+  PersistentAlertSchema,
+} from '../../types/api';
 import type {
   InferenceConfigState,
   PageId,
   RequestTelemetryRecord,
-  ReviewedComplianceEvent,
   SessionStats,
 } from '../../types/monitoring';
 import { MetricTile, Panel, StatusBadge } from '../ui/Primitives';
@@ -13,7 +25,7 @@ interface OverviewPageProps {
   health: HealthResponse | null;
   metadata: ModelMetadataResponse | null;
   stats: SessionStats;
-  alerts: ReviewedComplianceEvent[];
+  dbSummary: DashboardSummaryResponse | null;
   recentRecords: RequestTelemetryRecord[];
   config: InferenceConfigState;
   onNavigate: (page: PageId) => void;
@@ -23,14 +35,44 @@ export function OverviewPage({
   health,
   metadata,
   stats,
-  alerts,
+  dbSummary,
   recentRecords,
   config,
   onNavigate,
 }: OverviewPageProps) {
+  const [liveSummary, setLiveSummary] = useState<DashboardSummaryResponse | null>(dbSummary);
+  const [persistedAlerts, setPersistedAlerts] = useState<PersistentAlertSchema[]>([]);
+  const [sessions, setSessions] = useState<MonitoringSessionSchema[]>([]);
+  const [dbError, setDbError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLiveSummary(dbSummary);
+  }, [dbSummary]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all([
+      fetchDashboardSummary(controller.signal),
+      fetchPersistentAlerts({ limit: 5, signal: controller.signal }),
+      fetchMonitoringSessions({ limit: 8, signal: controller.signal }),
+    ])
+      .then(([summaryRes, alertsRes, sessionsRes]) => {
+        if (controller.signal.aborted) return;
+        setLiveSummary(summaryRes);
+        setPersistedAlerts(alertsRes.items);
+        setSessions(sessionsRes.items);
+        setDbError(null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setDbError(err instanceof Error ? err.message : 'Unable to fetch persisted telemetry.');
+      });
+    return () => controller.abort();
+  }, []);
+
   const totalPositivePpe =
     stats.ppeCounts.helmet + stats.ppeCounts.vest + stats.ppeCounts.gloves;
-  const pendingAlerts = alerts.filter((a) => a.reviewStatus === 'pending_review');
+  const summary = liveSummary ?? dbSummary;
 
   return (
     <div className="space-y-5">
@@ -40,7 +82,7 @@ export function OverviewPage({
             Operational Overview
           </h1>
           <p className="mt-0.5 text-sm text-[#475569]">
-            Real-time session telemetry from the active SafeGuard ONNX Runtime service.
+            PostgreSQL-backed monitoring statistics, recent persisted alerts, and live ONNX Runtime telemetry.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -71,30 +113,40 @@ export function OverviewPage({
         </div>
       </div>
 
+      {dbError ? (
+        <div className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          Database summary warning: {dbError}
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <MetricTile
-          label="Total Persons Detected"
-          value={stats.totalPersonsDetected}
-          detail={`Across ${stats.successfulRequests} completed inference calls`}
+          label="Monitoring Sessions (DB)"
+          value={summary?.total_sessions ?? 0}
+          detail={`${summary?.active_sessions ?? 0} active · ${summary?.total_frames_processed ?? 0} frames processed`}
           tone="info"
         />
         <MetricTile
-          label="PPE Detections"
-          value={totalPositivePpe}
-          detail={`Helmet ${stats.ppeCounts.helmet} | Vest ${stats.ppeCounts.vest} | Gloves ${stats.ppeCounts.gloves}`}
+          label="Persisted Alerts (DB)"
+          value={summary?.total_alerts ?? 0}
+          detail={`Pending ${summary?.pending_alerts ?? 0} · Confirmed ${summary?.confirmed_alerts ?? 0} · Dismissed ${summary?.dismissed_alerts ?? 0}`}
+          tone={(summary?.pending_alerts ?? 0) > 0 ? 'alert' : 'neutral'}
+        />
+        <MetricTile
+          label="Observed Workers (DB)"
+          value={summary?.total_workers_observed ?? 0}
+          detail={
+            summary?.mean_recorded_inference_ms != null
+              ? `Mean recorded infer ${summary.mean_recorded_inference_ms.toFixed(1)} ms`
+              : 'No recorded stream metrics yet'
+          }
           tone="ok"
         />
         <MetricTile
-          label="Missing-PPE Predictions"
-          value={stats.missingPpePredictions}
-          detail="Explicit no_helmet detections"
+          label="Browser Session Detections"
+          value={stats.totalPersonsDetected}
+          detail={`Positive PPE ${totalPositivePpe} · no_helmet ${stats.missingPpePredictions}`}
           tone={stats.missingPpePredictions > 0 ? 'warn' : 'neutral'}
-        />
-        <MetricTile
-          label="Potential Violation Alerts"
-          value={stats.potentialAlertsEmitted}
-          detail={`${pendingAlerts.length} awaiting human review`}
-          tone={pendingAlerts.length > 0 ? 'alert' : 'neutral'}
         />
       </div>
 
@@ -136,7 +188,7 @@ export function OverviewPage({
               </div>
             </div>
             <div className="rounded border border-[#E5E7EB] bg-[#F9FAFB] p-3">
-              <div className="text-[#475569]">Mean / P95 E2E Latency</div>
+              <div className="text-[#475569]">Browser Mean / P95 E2E</div>
               <div className="mt-1 font-mono font-semibold text-[#0F172A] tabular-nums">
                 {stats.meanApiResponseMs !== null
                   ? `${stats.meanApiResponseMs} / ${stats.p95ApiResponseMs} ms`
@@ -154,7 +206,7 @@ export function OverviewPage({
 
         <Panel
           title="Recent Potential Alerts"
-          subtitle="Requires operator verification"
+          subtitle="Persisted in PostgreSQL across restarts"
           actions={
             <button
               type="button"
@@ -165,47 +217,137 @@ export function OverviewPage({
             </button>
           }
         >
-          {alerts.length === 0 ? (
+          {persistedAlerts.length === 0 ? (
             <div className="flex flex-col items-start gap-2 py-4 text-xs text-[#475569]">
               <AlertTriangle className="h-4 w-4 text-slate-400" />
               <p>
-                No potential missing-helmet alerts recorded in this session yet. Run Live Monitoring or Image Compliance to evaluate frames.
+                No persisted compliance alerts recorded in PostgreSQL yet. Run Live Monitoring or Demo Video to persist evidence-backed events.
               </p>
             </div>
           ) : (
             <ul className="space-y-2">
-              {alerts.slice(0, 5).map((evt) => (
-                <li
-                  key={evt.id}
-                  className="rounded border border-[#E5E7EB] bg-[#F9FAFB] p-2.5 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[#0F172A]">
-                      Track #{evt.track_id}
-                    </span>
-                    <StatusBadge
-                      tone={
-                        evt.reviewStatus === 'dismissed_false_alarm'
-                          ? 'neutral'
-                          : evt.reviewStatus === 'verified_potential_event'
-                            ? 'ok'
-                            : 'alert'
-                      }
-                    >
-                      {evt.reviewStatus.replaceAll('_', ' ')}
-                    </StatusBadge>
-                  </div>
-                  <div className="mt-1 text-[#475569]">{evt.message}</div>
-                </li>
-              ))}
+              {persistedAlerts.map((evt) => {
+                const thumbUrl = resolveBackendAssetUrl(evt.evidence_frame_url);
+                return (
+                  <li
+                    key={evt.event_uid}
+                    className="flex items-start gap-2.5 rounded border border-[#E5E7EB] bg-[#F9FAFB] p-2.5 text-xs"
+                  >
+                    {thumbUrl ? (
+                      <img
+                        src={thumbUrl}
+                        alt={evt.violation_type}
+                        className="h-10 w-14 shrink-0 rounded border border-[#D1D5DB] object-cover"
+                      />
+                    ) : null}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#0F172A]">
+                          {evt.violation_type} · #{evt.track_id}
+                        </span>
+                        <StatusBadge
+                          tone={
+                            evt.review_status === 'dismissed'
+                              ? 'neutral'
+                              : evt.review_status === 'confirmed'
+                                ? 'ok'
+                                : 'alert'
+                          }
+                        >
+                          {evt.review_status}
+                        </StatusBadge>
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#475569]">
+                        Session #{evt.session_id} · {(evt.confidence * 100).toFixed(1)}% ·{' '}
+                        {new Date(evt.created_at).toLocaleString()}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </Panel>
       </div>
 
       <Panel
+        title="Monitoring Session History"
+        subtitle="Audit log distinguishing Demo Video streams from Live Camera sessions"
+        actions={
+          <span className="text-xs text-[#475569] tabular-nums">
+            Showing {sessions.length} latest sessions
+          </span>
+        }
+      >
+        {sessions.length === 0 ? (
+          <p className="py-3 text-xs text-[#475569]">
+            No persisted monitoring sessions recorded yet. Start a Demo Video stream or Live Camera feed to record session telemetry.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-[#E5E7EB] text-[#475569]">
+                  <th className="py-2 pr-3 font-medium">Session</th>
+                  <th className="py-2 pr-3 font-medium">Source Type</th>
+                  <th className="py-2 pr-3 font-medium">Status</th>
+                  <th className="py-2 pr-3 font-medium">Frames</th>
+                  <th className="py-2 pr-3 font-medium">Workers</th>
+                  <th className="py-2 pr-3 font-medium">Alerts</th>
+                  <th className="py-2 pr-3 font-medium">Model</th>
+                  <th className="py-2 font-medium">Started</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sessions.map((s) => (
+                  <tr key={s.id} className="border-b border-[#F3F4F6]">
+                    <td className="py-2 pr-3 font-mono text-[#0F172A]">
+                      #{s.id} · {s.stream_id}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <StatusBadge tone={s.session_type === 'demo_video' ? 'info' : 'neutral'}>
+                        {s.session_type === 'demo_video' ? (
+                          <span className="inline-flex items-center gap-1">
+                            <Film className="h-3 w-3" /> Demo Video
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1">
+                            <Camera className="h-3 w-3" /> Live Camera
+                          </span>
+                        )}
+                      </StatusBadge>
+                    </td>
+                    <td className="py-2 pr-3">
+                      <StatusBadge
+                        tone={
+                          s.status === 'active'
+                            ? 'ok'
+                            : s.status === 'paused'
+                              ? 'warn'
+                              : 'neutral'
+                        }
+                      >
+                        {s.status}
+                      </StatusBadge>
+                    </td>
+                    <td className="py-2 pr-3">{s.frames_processed}</td>
+                    <td className="py-2 pr-3">{s.workers_observed}</td>
+                    <td className="py-2 pr-3 font-semibold">{s.violations_count}</td>
+                    <td className="py-2 pr-3 font-mono text-[#475569]">{s.model_version}</td>
+                    <td className="py-2 text-[#475569]">
+                      {new Date(s.started_at).toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      <Panel
         title="Session Request Activity"
-        subtitle="Latest real FastAPI inference responses"
+        subtitle="Latest real FastAPI inference responses in current browser tab"
         actions={
           <span className="inline-flex items-center gap-1 text-xs text-[#475569] tabular-nums">
             <Activity className="h-3.5 w-3.5" />
@@ -215,7 +357,7 @@ export function OverviewPage({
       >
         {recentRecords.length === 0 ? (
           <p className="py-3 text-xs text-[#475569]">
-            No inference requests executed yet. Upload an image in Image Analysis or trigger an Example Gallery sample to begin recording real telemetry.
+            No inference requests executed in this tab yet. Upload an image in Image Analysis or start Demo Video monitoring to observe live request telemetry.
           </p>
         ) : (
           <div className="overflow-x-auto">

@@ -1,12 +1,22 @@
 import type {
+  AlertReviewActionResponse,
+  AlertReviewCreateRequest,
   ClassesResponse,
   ComplianceMonitorResponse,
   ComplianceResetResponse,
+  DashboardSummaryResponse,
   ErrorResponse,
   FramePredictResponse,
   HealthResponse,
   ModelMetadataResponse,
+  MonitoringSessionDetailResponse,
+  MonitoringSessionSchema,
+  MonitoringSessionsListResponse,
+  PersistentAlertSchema,
+  PersistentAlertsListResponse,
   PredictResponse,
+  VideoSourceSchema,
+  VideoSourcesListResponse,
 } from '../types/api';
 
 const API_BASE_URL =
@@ -286,4 +296,205 @@ export async function resetComplianceStream(
     throw await parseErrorResponse(response);
   }
   return (await response.json()) as ComplianceResetResponse;
+}
+
+export function resolveBackendAssetUrl(pathOrUrl: string | null): string | null {
+  if (!pathOrUrl) return null;
+  if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
+    return pathOrUrl;
+  }
+  if (API_BASE_URL.startsWith('http://') || API_BASE_URL.startsWith('https://')) {
+    return `${API_BASE_URL}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+  }
+  return pathOrUrl;
+}
+
+export async function fetchMonitoringSessions(
+  options: { sessionType?: string; status?: string; limit?: number; signal?: AbortSignal } = {},
+): Promise<MonitoringSessionsListResponse> {
+  const qs = buildQuery({
+    session_type: options.sessionType,
+    status: options.status,
+    limit: options.limit,
+  });
+  const response = await fetch(`${API_BASE_URL}/monitoring/sessions${qs}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as MonitoringSessionsListResponse;
+}
+
+export async function createMonitoringSession(body: {
+  stream_id: string;
+  session_type: 'webcam' | 'demo_video';
+  video_source_id?: number | null;
+  metadata?: Record<string, unknown>;
+}): Promise<MonitoringSessionSchema> {
+  const response = await fetch(`${API_BASE_URL}/monitoring/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as MonitoringSessionSchema;
+}
+
+export async function fetchMonitoringSessionDetail(
+  sessionId: number,
+  signal?: AbortSignal,
+): Promise<MonitoringSessionDetailResponse> {
+  const response = await fetch(`${API_BASE_URL}/monitoring/sessions/${sessionId}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as MonitoringSessionDetailResponse;
+}
+
+export async function stopMonitoringSession(
+  sessionId: number,
+): Promise<MonitoringSessionSchema> {
+  const response = await fetch(`${API_BASE_URL}/monitoring/sessions/${sessionId}/stop`, {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as MonitoringSessionSchema;
+}
+
+export async function fetchPersistentAlerts(
+  options: {
+    reviewStatus?: string;
+    sessionId?: number;
+    violationType?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<PersistentAlertsListResponse> {
+  const qs = buildQuery({
+    review_status: options.reviewStatus,
+    session_id: options.sessionId,
+    violation_type: options.violationType,
+    limit: options.limit,
+  });
+  const response = await fetch(`${API_BASE_URL}/alerts${qs}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as PersistentAlertsListResponse;
+}
+
+export async function fetchAlertDetail(
+  eventId: string,
+  signal?: AbortSignal,
+): Promise<PersistentAlertSchema> {
+  const response = await fetch(`${API_BASE_URL}/alerts/${encodeURIComponent(eventId)}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as PersistentAlertSchema;
+}
+
+export async function submitAlertReview(
+  eventId: string,
+  payload: AlertReviewCreateRequest,
+): Promise<AlertReviewActionResponse> {
+  const response = await fetch(
+    `${API_BASE_URL}/alerts/${encodeURIComponent(eventId)}/review`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as AlertReviewActionResponse;
+}
+
+export async function fetchDashboardSummary(
+  signal?: AbortSignal,
+): Promise<DashboardSummaryResponse> {
+  const response = await fetch(`${API_BASE_URL}/monitoring/dashboard-summary`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as DashboardSummaryResponse;
+}
+
+export async function fetchVideoSources(
+  signal?: AbortSignal,
+): Promise<VideoSourcesListResponse> {
+  const response = await fetch(`${API_BASE_URL}/monitoring/video-sources`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as VideoSourcesListResponse;
+}
+
+export async function uploadVideoSource(
+  file: File,
+  options: { name?: string; licenseInfo?: string } = {},
+): Promise<VideoSourceSchema> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  if (options.name) form.append('name', options.name);
+  if (options.licenseInfo) form.append('license_info', options.licenseInfo);
+
+  const response = await fetch(`${API_BASE_URL}/monitoring/video-sources`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+  return (await response.json()) as VideoSourceSchema;
+}
+
+export function buildDemoVideoWsUrl(
+  sourceId: number,
+  options: { stride?: number; conf?: number; iou?: number } = {},
+): string {
+  const qs = buildQuery({
+    stride: options.stride ?? 3,
+    conf: options.conf,
+    iou: options.iou,
+  });
+  const path = `${API_BASE_URL}/monitoring/ws/video/${sourceId}${qs}`;
+  if (path.startsWith('http://')) {
+    return path.replace(/^http:\/\//, 'ws://');
+  }
+  if (path.startsWith('https://')) {
+    return path.replace(/^https:\/\//, 'wss://');
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${path}`;
 }

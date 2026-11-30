@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request, status
 
 from backend.app.config import Settings, get_settings
 from backend.app.services.compliance_service import CompliancePipelineService
+from backend.app.services.evidence_storage import EvidenceStorage
 from backend.app.services.inference_service import InferenceService
+from backend.app.services.monitoring_repository import MonitoringRepository
 from src.compliance.rules import ComplianceConfig
 from src.tracking.tracker import TrackerConfig
 
@@ -31,7 +34,10 @@ def get_inference_service(request: Request) -> InferenceService:
 
 
 def build_compliance_service(
-    settings: Settings, inference_service: InferenceService
+    settings: Settings,
+    inference_service: InferenceService,
+    repository: MonitoringRepository | None = None,
+    evidence_storage: EvidenceStorage | None = None,
 ) -> CompliancePipelineService:
     """Construct CompliancePipelineService consistently from runtime settings."""
     return CompliancePipelineService(
@@ -49,7 +55,29 @@ def build_compliance_service(
             match_iou_threshold=settings.tracker_iou_threshold,
             max_age=settings.tracker_max_age,
         ),
+        repository=repository,
+        evidence_storage=evidence_storage,
     )
+
+
+def get_monitoring_repository(request: Request) -> MonitoringRepository:
+    """Retrieve initialized MonitoringRepository from application state."""
+    repo = getattr(request.app.state, "monitoring_repo", None)
+    if repo is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Application persistence repository is not initialized.",
+        )
+    return repo
+
+
+def get_evidence_storage(request: Request) -> EvidenceStorage:
+    """Retrieve initialized EvidenceStorage from application state."""
+    storage = getattr(request.app.state, "evidence_storage", None)
+    if storage is None:
+        settings = get_settings()
+        return EvidenceStorage(Path(settings.evidence_dir))
+    return storage
 
 
 def get_compliance_service(request: Request) -> CompliancePipelineService:
@@ -58,7 +86,12 @@ def get_compliance_service(request: Request) -> CompliancePipelineService:
     if existing is not None:
         return existing
     settings = get_settings()
-    return build_compliance_service(settings, get_inference_service(request))
+    return build_compliance_service(
+        settings,
+        get_inference_service(request),
+        repository=getattr(request.app.state, "monitoring_repo", None),
+        evidence_storage=getattr(request.app.state, "evidence_storage", None),
+    )
 
 
 def get_request_id(request: Request) -> str:
@@ -71,4 +104,6 @@ InferenceServiceDep = Annotated[InferenceService, Depends(get_inference_service)
 ComplianceServiceDep = Annotated[
     CompliancePipelineService, Depends(get_compliance_service)
 ]
+MonitoringRepoDep = Annotated[MonitoringRepository, Depends(get_monitoring_repository)]
+EvidenceStorageDep = Annotated[EvidenceStorage, Depends(get_evidence_storage)]
 RequestIdDep = Annotated[str, Depends(get_request_id)]

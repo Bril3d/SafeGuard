@@ -27,12 +27,14 @@ WORKDIR /app
 
 RUN addgroup --system appgroup && \
     adduser --system --ingroup appgroup appuser && \
-    mkdir -p /app/models/production /app/logs && \
+    mkdir -p /app/models/production /app/logs /app/evidence && \
     chown -R appuser:appgroup /app
 
 COPY --from=builder /opt/venv /opt/venv
+COPY alembic.ini ./alembic.ini
 COPY configs/class_mapping.yaml ./configs/class_mapping.yaml
 COPY backend/__init__.py ./backend/__init__.py
+COPY backend/alembic ./backend/alembic
 COPY backend/app ./backend/app
 COPY src/__init__.py ./src/__init__.py
 COPY src/compliance ./src/compliance

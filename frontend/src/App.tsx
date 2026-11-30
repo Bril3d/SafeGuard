@@ -14,9 +14,15 @@ const AnalyticsPage = lazy(() =>
   })),
 );
 import { useSessionTelemetry } from './hooks/useSessionTelemetry';
-import { fetchClasses, fetchHealth, fetchModelMetadata } from './services/api';
+import {
+  fetchClasses,
+  fetchDashboardSummary,
+  fetchHealth,
+  fetchModelMetadata,
+} from './services/api';
 import type {
   ClassesResponse,
+  DashboardSummaryResponse,
   HealthResponse,
   ModelMetadataResponse,
 } from './types/api';
@@ -30,6 +36,7 @@ export function App() {
   const [metadata, setMetadata] = useState<ModelMetadataResponse | null>(null);
   const [classes, setClasses] = useState<ClassesResponse | null>(null);
   const [metadataError, setMetadataError] = useState<string | null>(null);
+  const [dbSummary, setDbSummary] = useState<DashboardSummaryResponse | null>(null);
   const [liveActive, setLiveActive] = useState(false);
 
   const [config, setConfig] = useState<InferenceConfigState>({
@@ -46,19 +53,30 @@ export function App() {
     setLiveFps,
     recordSuccess,
     recordError,
-    updateAlertReview,
     resetSession,
   } = useSessionTelemetry();
+
+  const refreshDbSummary = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const summary = await fetchDashboardSummary(signal);
+      if (!signal?.aborted) {
+        setDbSummary(summary);
+      }
+    } catch {
+      // Non-fatal if DB summary endpoint is momentarily unavailable.
+    }
+  }, []);
 
   const loadBackendState = useCallback(async (signal?: AbortSignal) => {
     setHealthLoading(true);
     setHealthError(null);
     setMetadataError(null);
 
-    const [hRes, mRes, cRes] = await Promise.allSettled([
+    const [hRes, mRes, cRes, dRes] = await Promise.allSettled([
       fetchHealth(signal),
       fetchModelMetadata(signal),
       fetchClasses(signal),
+      fetchDashboardSummary(signal),
     ]);
 
     if (signal?.aborted) return;
@@ -89,6 +107,10 @@ export function App() {
       setClasses(null);
     }
 
+    if (dRes.status === 'fulfilled') {
+      setDbSummary(dRes.value);
+    }
+
     setHealthLoading(false);
   }, []);
 
@@ -98,9 +120,19 @@ export function App() {
     return () => controller.abort();
   }, [loadBackendState]);
 
-  const pendingAlertCount = alerts.filter(
-    (a) => a.reviewStatus === 'pending_review',
-  ).length;
+  const handleRecordSuccess = useCallback(
+    (params: Parameters<typeof recordSuccess>[0]) => {
+      recordSuccess(params);
+      if (params.events && params.events.length > 0) {
+        void refreshDbSummary();
+      }
+    },
+    [recordSuccess, refreshDbSummary],
+  );
+
+  const pendingAlertCount =
+    dbSummary?.pending_alerts ??
+    alerts.filter((a) => a.reviewStatus === 'pending_review').length;
 
   return (
     <AppShell
@@ -119,7 +151,7 @@ export function App() {
           health={health}
           metadata={metadata}
           stats={stats}
-          alerts={alerts}
+          dbSummary={dbSummary}
           recentRecords={records}
           config={config}
           onNavigate={setActivePage}
@@ -130,16 +162,18 @@ export function App() {
         <LiveMonitoringPage
           config={config}
           onLiveActiveChange={setLiveActive}
-          onRecordSuccess={recordSuccess}
+          onRecordSuccess={handleRecordSuccess}
           onRecordError={recordError}
           onFpsChange={setLiveFps}
+          onEventsPersisted={() => void refreshDbSummary()}
+          onNavigateAlerts={() => setActivePage('alerts')}
         />
       ) : null}
 
       {activePage === 'image' ? (
         <ImageAnalysisPage
           config={config}
-          onRecordSuccess={recordSuccess}
+          onRecordSuccess={handleRecordSuccess}
           onRecordError={recordError}
         />
       ) : null}
@@ -147,13 +181,13 @@ export function App() {
       {activePage === 'gallery' ? (
         <ExampleGalleryPage
           config={config}
-          onRecordSuccess={recordSuccess}
+          onRecordSuccess={handleRecordSuccess}
           onRecordError={recordError}
         />
       ) : null}
 
       {activePage === 'alerts' ? (
-        <AlertHistoryPage alerts={alerts} onUpdateReview={updateAlertReview} />
+        <AlertHistoryPage onAlertsChanged={() => void refreshDbSummary()} />
       ) : null}
 
       {activePage === 'analytics' ? (
