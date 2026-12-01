@@ -26,7 +26,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build multi-service Compose images
-        run: docker compose build backend frontend mlflow
+        run: docker compose build backend frontend mlflow prefect-worker
 
       - name: Build offline training Dockerfile and reclaim CI disk space
         run: |
@@ -63,7 +63,7 @@ jobs:
           set -euo pipefail
           OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           SHORT_SHA="${GITHUB_SHA::7}"
-          for svc in backend frontend mlflow; do
+          for svc in backend frontend mlflow prefect-worker; do
             docker tag "safeguard-${svc}:latest" "ghcr.io/${OWNER}/safeguard-${svc}:sha-${SHORT_SHA}"
             docker tag "safeguard-${svc}:latest" "ghcr.io/${OWNER}/safeguard-${svc}:latest"
             docker push "ghcr.io/${OWNER}/safeguard-${svc}:sha-${SHORT_SHA}"
