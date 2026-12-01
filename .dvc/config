@@ -1,6 +1,8 @@
 [cache]
     type = "copy,symlink"
 [core]
-    remote = localstore
+    remote = gdrive
 ['remote "localstore"']
     url = local_remote
+['remote "gdrive"']
+    url = gdrive://15HZjQamI0Ol0OfCpuSMGF0IHANjqzhlN
